@@ -67,6 +67,7 @@ type Config struct {
 	search       string
 	v1Convert    bool
 	workspaceID  string
+	paths        []string
 }
 
 // DockerHubRepository represents a Docker Hub repository
@@ -211,6 +212,15 @@ func main() {
 			fmt.Printf("Error in docker command: %v\n", err)
 			os.Exit(1)
 		}
+	case "filesystem":
+		if len(config.paths) == 0 {
+			fmt.Println("At least one path must be specified for 'filesystem' command")
+			os.Exit(1)
+		}
+		if err := filesystemMain(config); err != nil {
+			fmt.Printf("Error in filesystem command: %v\n", err)
+			os.Exit(1)
+		}
 	default:
 		fmt.Printf("Unknown command: %s\n", config.command)
 		os.Exit(1)
@@ -227,22 +237,24 @@ func parseFlags() *Config {
 	cmdFlags.Usage = func() {
 		fmt.Printf(`TruffleHog Wrapper - A tool for scanning repositories and containers
 
-Usage: go run trufflehogWrapper.go <command> [options]
+Usage: go run trufflehog4.go <command> [options]
 
 Commands:
-  github   Scan GitHub repositories
-  ghcr     Scan GitHub Container Registry images
-  docker   Scan Docker Hub images
-  postman  Scan Postman workspaces
+  github      Scan GitHub repositories
+  ghcr        Scan GitHub Container Registry images
+  docker      Scan Docker Hub images
+  postman     Scan Postman workspaces
+  filesystem  Scan local files and directories
 
 Options:
 `, os.Args[0])
 		cmdFlags.PrintDefaults()
 		fmt.Println("\nExamples:")
-		fmt.Println("  Scan GitHub org:           trufflehogWrapper github --github-org myorg --trufflehog")
-		fmt.Println("  Scan Docker Hub:           trufflehogWrapper docker --scan-org myorg")
-		fmt.Println("  Scan GitHub containers:    trufflehogWrapper ghcr --github-org myorg")
-		fmt.Println("  Scan Postman workspaces:   trufflehogWrapper postman --token mytoken")
+		fmt.Println("  Scan GitHub org:           trufflehog4 github --github-org myorg --trufflehog")
+		fmt.Println("  Scan Docker Hub:           trufflehog4 docker --scan-org myorg")
+		fmt.Println("  Scan GitHub containers:    trufflehog4 ghcr --github-org myorg")
+		fmt.Println("  Scan Postman workspaces:   trufflehog4 postman --token mytoken")
+		fmt.Println("  Scan filesystem paths:     trufflehog4 filesystem path/to/file.txt path/to/dir")
 	}
 
 	// Define command-line flags
@@ -286,6 +298,11 @@ Options:
 	if err := cmdFlags.Parse(os.Args[2:]); err != nil {
 		fmt.Printf("Error parsing flags: %v\n", err)
 		os.Exit(1)
+	}
+
+	// Positional args are paths for the filesystem command
+	if config.command == "filesystem" {
+		config.paths = cmdFlags.Args()
 	}
 
 	return config
@@ -341,7 +358,7 @@ func getUserPublicRepos(username string, token string, maxRepoSizeKB int, noFork
 
 			// Skip repos older than cutoff date if timeLimit is specified
 			if timeLimit > 0 && repo.UpdatedAt.Before(cutoffDate) {
-				fmt.Printf("Skipping old repo %s (last updated: %s) for user %s\n", 
+				fmt.Printf("Skipping old repo %s (last updated: %s) for user %s\n",
 					repo.Name, repo.UpdatedAt.Format("2006-01-02"), username)
 				continue
 			}
@@ -350,7 +367,7 @@ func getUserPublicRepos(username string, token string, maxRepoSizeKB int, noFork
 			if !repo.Private && (maxRepoSizeKB == 0 || repo.Size <= maxRepoSizeKB) {
 				repos = append(repos, repo.CloneURL)
 			} else if maxRepoSizeKB > 0 && repo.Size > maxRepoSizeKB {
-				fmt.Printf("Skipping %s for user %s (size: %.2f MB)\n", 
+				fmt.Printf("Skipping %s for user %s (size: %.2f MB)\n",
 					repo.Name, username, float64(repo.Size)/1000)
 			}
 		}
@@ -536,18 +553,18 @@ func dockerLogin(registry, username, token string) error {
 	fmt.Printf("Logging in to %s as %s...\n", registry, username)
 	cmd := exec.Command("docker", "login", registry, "-u", username, "--password-stdin")
 	cmd.Stdin = strings.NewReader(token)
-	
+
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to log in to %s: %v", registry, err)
 	}
-	
+
 	fmt.Println("Login succeeded!")
 	return nil
 }
 
 func scanDockerImage(imageName string, verify bool, useDockle bool) error {
 	var cmd *exec.Cmd
-	
+
 	if useDockle {
 		fmt.Printf("Scanning image with Dockle: %s\n", imageName)
 		cmd = exec.Command("dockle", imageName)
@@ -673,7 +690,7 @@ func ghcrMain(config *Config) error {
 			return fmt.Errorf("error reading user list file: %v", err)
 		}
 		users := strings.Split(strings.TrimSpace(string(content)), "\n")
-		
+
 		for _, user := range users {
 			fmt.Printf("\nScanning GitHub Container Registry for user: %s\n", user)
 			repos, err := getUserRepos(user, config.token)
@@ -732,7 +749,7 @@ func getPostmanWorkspaces(token string, searchQuery string) ([]PostmanWorkspace,
 	}
 
 	req.Header.Set("X-Api-Key", token)
-	
+
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -787,6 +804,33 @@ func runTruffleHogPostman(token string, workspaces []PostmanWorkspace, verify bo
 	}
 
 	fmt.Println("TruffleHog scanning completed for all workspaces.")
+	return nil
+}
+
+func filesystemMain(config *Config) error {
+	for _, path := range config.paths {
+		if _, err := os.Stat(path); err != nil {
+			fmt.Printf("Skipping %s: %v\n", path, err)
+			continue
+		}
+
+		fmt.Printf("Running trufflehog on filesystem path: %s\n", path)
+
+		args := []string{"filesystem", path}
+		if config.onlyVerified {
+			args = append(args, "--only-verified")
+		} else if !config.verify {
+			args = append(args, "--no-verification")
+		}
+
+		cmd := exec.Command("trufflehog", args...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+
+		if err := cmd.Run(); err != nil {
+			fmt.Printf("Error running trufflehog on %s: %v\n", path, err)
+		}
+	}
 	return nil
 }
 
@@ -1019,4 +1063,4 @@ func cleanupImageDirectories(imageName string) error {
 		}
 	}
 	return nil
-} 
+}
